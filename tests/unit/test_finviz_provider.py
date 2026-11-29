@@ -363,6 +363,85 @@ def test_parse_categories_2026_11_etf_format():
     }
 
 
+# Verbatim shape of the live header block as of 2026-11-29 (changed ~2026-11-27): one attribute
+# per line and the link text on its own indented line. The single-space `<a href="..." class=`
+# pattern matched none of it, so every equity lost its sector and the 11-28/11-29 refreshes aborted.
+_AAPL_CATEGORIES_HTML_2026_11_27 = """
+                <div class="quote-header_categories">
+                    <a
+    href="/screener/stocks?v=111&f=sec_technology"
+    class="quote-header_category"
+    title="Technology"
+>
+    Technology
+</a><a
+    href="/screener/stocks?v=111&f=industry_consumerelectronics"
+    class="quote-header_category"
+    title="Consumer Electronics"
+>
+    Consumer Electronics
+</a><a
+    href="/screener/stocks?v=111&f=geo_usa"
+    class="quote-header_category"
+    title="USA"
+>
+    USA
+</a><a
+    href="/screener/stocks?v=111&f=cap_mega"
+    class="quote-header_category"
+    title="Mega"
+>
+    Mega
+</a><a
+    href="/screener/stocks?v=111&f=exch_nasd"
+    class="quote-header_category"
+    title="NASD"
+>
+    NASD
+</a>
+                </div>
+                <div class="js-quote-actions-static quote-header_actions">
+                    <a href="/screener/stocks?v=111&f=sec_energy" class="quote-header_category">Outside</a>
+                </div>
+"""
+_SPY_CATEGORIES_HTML_2026_11_27 = """
+                <div class="quote-header_categories">
+                    <a
+    href="/screener/etf?v=181&f=etf_category_usequitiesbroadmarketsize&ft=5"
+    class="quote-header_category"
+    title="US Equities - Broad Market &amp; Size"
+>
+    US Equities - Broad Market &amp; Size
+</a><a
+    href="/screener/etf?v=181&f=etf_region_us&ft=5"
+    class="quote-header_category"
+    title="US"
+>
+    US
+</a><a
+    href="/screener/etf?v=181&f=exch_nyse"
+    class="quote-header_category"
+    title="NYSE"
+>
+    NYSE
+</a>
+                </div>
+"""
+
+
+def test_parse_categories_2026_11_27_multiline_equity_format():
+    # Also proves the scope stops at the block's </div>: the "Outside" link after it is ignored.
+    assert _parse_categories(_AAPL_CATEGORIES_HTML_2026_11_27) == {
+        "sector": "Technology", "industry": "Consumer Electronics", "country": "USA",
+        "cap_size": "Mega", "exchange": "NASD",
+    }
+
+
+def test_parse_categories_2026_11_27_multiline_etf_format():
+    # ETF-only filters (etf_category_/etf_region_) are not mapped; exchange still is.
+    assert _parse_categories(_SPY_CATEGORIES_HTML_2026_11_27) == {"exchange": "NYSE"}
+
+
 def test_parse_categories_ignores_links_without_a_known_filter_prefix():
     block = (
         '<div class="quote-header_categories">'

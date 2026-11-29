@@ -18,8 +18,10 @@ auth, no cookies) returning HTTP 200. This adapter scrapes that page instead of 
 
 Confirmed against a live fetch of https://finviz.com/quote?t=AAPL (2026-08-20, browser-like
 User-Agent) — the older `/quote.ashx?t=` path still exists but now 301-redirects here; this
-adapter calls the canonical `/quote?t=` URL directly and also sets `follow_redirects=True`
-defensively, in case Finviz's own path changes again:
+adapter calls the canonical URL directly and also sets `follow_redirects=True` defensively, in
+case Finviz's own path changes again. (By 2026-11-29 `/quote?t=` itself 301-redirects to
+`/stock?t=` for equities and ETFs alike — so `/stock?t=` is now the URL called, saving one
+redirect round-trip per ticker, ~520 per daily refresh.)
 - The page's fundamentals grid is server-rendered HTML, present in the raw response body itself —
   not injected by client-side JS. A plain `httpx.get` with a browser-like User-Agent is sufficient;
   no headless browser needed (verified: the same markup appears whether fetched via `curl` or via
@@ -90,7 +92,7 @@ import httpx
 
 from packages.shared.schemas import FundamentalsRecord
 
-_QUOTE_URL = "https://finviz.com/quote?t={ticker}"
+_QUOTE_URL = "https://finviz.com/stock?t={ticker}"
 _PRICE_API_URL = "https://finviz.com/api/quote"
 _PRICE_HISTORY_DAYS = 1825  # 5 calendar years -> ~1250 trading days. Widened from the original
 # 190-day (~6 month) window so docs/index.html's Semana/Mes candlestick cadences have enough
@@ -185,11 +187,19 @@ def _clean_text(html_fragment: str) -> str:
 # old href made every ticker lose its sector silently for 10 days (no sector -> no sector medians
 # -> no "Análisis" on the site). So the pattern now only requires an href carrying an
 # `f=<prefix>_` filter, whatever the path; old and new formats are both accepted.
-_CATEGORY_PATTERN = re.compile(
-    r'<a href="[^"]*[?&]f=(?P<kind>sec|industry|ind|etf_sectype|geo|cap|exch)_[^"]*" '
-    r'class="quote-header_category"[^>]*>(?P<text>.*?)</a>',
-    re.S,
+#
+# Changed again ~2026-11-27 (confirmed live 2026-11-29; the 11-28 and 11-29 refreshes aborted on the
+# no-sector safety net): each attribute now sits on its own line (`<a\n    href="..."\n
+# class="..."\n    title="..."\n>\n    Technology\n</a>`), so a pattern expecting
+# `<a href="..." class=` separated by one space matched nothing. Each <a> is now matched on its
+# own, and its href and class are checked independently — whitespace, line breaks and attribute
+# order no longer matter. (ETF pages also switched to etf_category_/etf_region_/etf_aum_ filters,
+# which are deliberately not mapped: ETF analysis never uses these header categories.)
+_CATEGORY_LINK_PATTERN = re.compile(r"<a\b(?P<attrs>[^>]*)>(?P<text>.*?)</a>", re.S)
+_CATEGORY_HREF_PATTERN = re.compile(
+    r'\bhref="[^"]*[?&]f=(?P<kind>sec|industry|ind|etf_sectype|geo|cap|exch)_'
 )
+_CATEGORY_CLASS_PATTERN = re.compile(r'\bclass="(?:[^"]*\s)?quote-header_category(?:\s[^"]*)?"')
 _CATEGORY_KIND_NAMES = {
     "sec": "sector", "ind": "industry", "industry": "industry", "etf_sectype": "industry",
     "geo": "country", "cap": "cap_size", "exch": "exchange",
@@ -198,18 +208,25 @@ _CATEGORY_KIND_NAMES = {
 
 def _parse_categories(body: str) -> dict[str, str]:
     """Returns whatever subset of {sector, industry, country, cap_size, exchange} this page's
-    header block actually has — never guesses a missing one. Scoped to the header block only (the
-    first ~2000 chars after its marker class; the 2026-11 hrefs are longer than the old ones), not
-    searched over the whole page, so it can't accidentally match an unrelated
-    `quote-header_category`-styled link elsewhere."""
+    header block actually has — never guesses a missing one. Scoped to the header block only (up to
+    its closing </div> — the block holds nothing but <a> links — capped at 5000 chars in case that
+    tag is ever missing), not searched over the whole page, so it can't accidentally match an
+    unrelated `quote-header_category`-styled link elsewhere."""
     start = body.find("quote-header_categories")
     if start == -1:
         return {}
-    block = body[start : start + 2000]
-    return {
-        _CATEGORY_KIND_NAMES[m.group("kind")]: html.unescape(_clean_text(m.group("text")))
-        for m in _CATEGORY_PATTERN.finditer(block)
-    }
+    end = body.find("</div>", start)
+    block = body[start : min(end if end != -1 else len(body), start + 5000)]
+    categories: dict[str, str] = {}
+    for link in _CATEGORY_LINK_PATTERN.finditer(block):
+        attrs = link.group("attrs")
+        href = _CATEGORY_HREF_PATTERN.search(attrs)
+        if href is None or not _CATEGORY_CLASS_PATTERN.search(attrs):
+            continue
+        text = " ".join(html.unescape(_clean_text(link.group("text"))).split())
+        if text:
+            categories[_CATEGORY_KIND_NAMES[href.group("kind")]] = text
+    return categories
 
 
 # Company/fund display name, confirmed live 2026-09-24 against V ("Visa Inc"), BRK-B ("Berkshire

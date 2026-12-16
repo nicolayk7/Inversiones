@@ -354,10 +354,15 @@ def _compute_sector_stats(
         sector = snapshot["categories"].get("sector")
         if not sector:
             continue
-        for _, tooltip, _ in _EQUITY_ANALYSIS_METRICS:
+        for _, tooltip, direction in _EQUITY_ANALYSIS_METRICS:
             value = _parse_finviz_number(snapshot["fields"].get(tooltip, "-"))
-            if value is not None:
-                by_sector.setdefault(sector, {}).setdefault(tooltip, []).append(value)
+            if value is None:
+                continue
+            # A negative multiple (EV/EBITDA with negative EBITDA) isn't "cheap", it's undefined —
+            # letting it into the median would drag the sector's reference down for everyone.
+            if direction == "lower_is_cheaper" and value <= 0:
+                continue
+            by_sector.setdefault(sector, {}).setdefault(tooltip, []).append(value)
 
     stats: dict[str, dict[str, dict[str, float]]] = {}
     for sector, metrics in by_sector.items():
@@ -370,8 +375,13 @@ def _compute_sector_stats(
 
 
 def _read_comparison(value: float, median: float, direction: str) -> str:
-    if median == 0:
-        return "sin referencia (mediana del sector es 0)"
+    if median <= 0:
+        return "sin referencia (mediana del sector es 0 o negativa)"
+    if direction == "lower_is_cheaper" and value <= 0:
+        # value/median would be < 0.9 and read as "cheaper" — e.g. IBKR's EV/EBITDA of -1.58
+        # (2026-12-16). A multiple over negative earnings/EBITDA has no valuation meaning.
+        # Wording deliberately avoids the phrases docs/js/logic.js scores (+1/-1), so it counts 0.
+        return "no comparable (múltiplo negativo o cero: utilidades/EBITDA no positivos)"
     ratio = value / median
     if 0.9 <= ratio <= 1.1:
         return "en línea con la mediana del sector"
@@ -382,19 +392,43 @@ def _read_comparison(value: float, median: float, direction: str) -> str:
 
 
 def _growth_note(charts: dict | None) -> str | None:
-    """One sentence from the sales chart's last two annual points, already scraped — no extra
-    fetch. None if there isn't enough history to compare (never fabricated)."""
+    """One sentence on sales growth from the sales chart already scraped — no extra fetch. None if
+    there isn't enough history to compare (never fabricated).
+
+    Compares like with like. Preferred: the last 4 quarters vs. the 4 before them (true trailing
+    year-over-year). Fallback: the last two full fiscal years. It used to compare the annual
+    chart's last two points, which are "TTM" and the last fiscal year — overlapping periods, so the
+    "interanual" figure understated growth (PLTR showed 62.8% when its trailing-year sales had
+    grown ~87%, 2026-12-16)."""
     if not charts or "sales" not in charts:
         return None
-    annual = charts["sales"].get("annual", [])
+    sales = charts["sales"]
+
+    quarterly = [q for q in sales.get("quarterly", []) if q.get("value") is not None]
+    if len(quarterly) >= 8:
+        recent, prior = quarterly[-4:], quarterly[-8:-4]
+        prior_total = sum(q["value"] for q in prior)
+        if prior_total > 0:
+            change = (sum(q["value"] for q in recent) - prior_total) / prior_total * 100
+            direction = "creciendo" if change > 0 else "cayendo"
+            return (
+                f"Ventas de los últimos 12 meses {direction} {abs(change):.1f}% frente a los 12 "
+                f"meses anteriores ({recent[0]['name']}–{recent[-1]['name']} vs. "
+                f"{prior[0]['name']}–{prior[-1]['name']})."
+            )
+
+    annual = [
+        a for a in sales.get("annual", [])
+        if a.get("value") is not None and not a.get("isOutlined") and a.get("name") != "TTM"
+    ]
     if len(annual) < 2:
         return None
     latest, prior = annual[-1], annual[-2]
-    if not prior["value"]:
+    if not prior["value"] or prior["value"] <= 0:
         return None
-    yoy = (latest["value"] - prior["value"]) / abs(prior["value"]) * 100
+    yoy = (latest["value"] - prior["value"]) / prior["value"] * 100
     direction = "creciendo" if yoy > 0 else "cayendo"
-    return f"Ventas {direction} {abs(yoy):.1f}% interanual ({prior['name']} → {latest['name']})."
+    return f"Ventas {direction} {abs(yoy):.1f}% en el año fiscal {latest['name']} vs. {prior['name']}."
 
 
 def _build_equity_analysis(

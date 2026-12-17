@@ -602,6 +602,7 @@
   .sec-table td { font-family: "JetBrains Mono", ui-monospace, monospace; font-weight: 500; }
   /* Labels stay put while the years scroll sideways on narrow screens. */
   .sec-table tbody th, .sec-table thead th:first-child { position: sticky; left: 0; background: var(--panel); z-index: 1; }
+  .sec-table .sec-filed th, .sec-table .sec-filed td { color: var(--muted); font-size: 11px; font-weight: 400; white-space: nowrap; }
   .sec-check { padding: 9px 0 0; font-size: 12.5px; line-height: 1.45; }
   .sec-check.warn { color: var(--warn); }
   .sec-panel .analysis-footnote { margin-top: 10px; }
@@ -863,16 +864,30 @@ function renderSec(sec, data) {
   const metrics = sec.metrics.filter(m => m.values.some(v => v !== null && v !== undefined));
   const head = sec.years.map(y =>
     `<th title="Año fiscal terminado el ${escapeHtml(y.period_end)} · 10-K presentado el ${escapeHtml(y.first_filed)}">${escapeHtml(y.label)}</th>`).join("");
-  const rows = metrics.map(m => `<tr><th>${escapeHtml(m.label)}</th>${m.values.map(v =>
-    `<td class="${typeof v === "number" && v < 0 ? "neg" : ""}">${formatSecValue(v, m.unit)}</td>`).join("")}</tr>`).join("");
+  const eps = metrics.find(m => m.key === "eps_diluted");
+  const split = secSplitDetail(eps);
+  const rows = metrics.map(m => `<tr><th>${escapeHtml(m.label)}${m === eps && split ? " (ajustado por split)" : ""}</th>${m.values.map(v =>
+    `<td class="${typeof v === "number" && v < 0 ? "neg" : ""}">${formatSecValue(v, m.unit)}</td>`).join("")}</tr>${m === eps && split
+    ? `<tr class="sec-filed"><th>BPA en el 10-K y factor</th>${split.cells.map(c => `<td>${escapeHtml(c)}</td>`).join("")}</tr>` : ""}`).join("");
+  const splitNotes = (split
+    ? `<div class="sec-check">El BPA está ajustado por split (${escapeHtml(split.ratios.join(", "))}) para que todos los años usen la misma base de acciones, la de su último informe. El factor sale de los propios informes: las acciones medias de un mismo periodo, antes y después del split. La cifra del 10-K está en la fila de debajo del BPA.</div>`
+    : "") + (eps && eps.split_unconfirmed
+    ? `<div class="sec-check warn">⚠ La empresa informó de un split (${escapeHtml(eps.split_unconfirmed)}) cuyo factor no se puede confirmar con sus informes a la SEC: el BPA anterior se deja como se presentó, sin ajustar, y puede no ser comparable.</div>`
+    : "");
   const missing = sec.metrics.length - metrics.length;
 
+  const epsMismatch = c => {
+    const ratio = splitLikeRatio(c.sec, c.finviz);
+    return ratio
+      ? `La proporción es la de un split ${ratio} que Finviz ya refleja y que no se ha podido confirmar en los informes a la SEC; por eso el BPA de la SEC no se ajusta.`
+      : "Suele deberse a una escisión posterior al 10-K, a un split que los informes a la SEC aún no recogen o a una re-expresión.";
+  };
   const checks = secCrossCheck(sec, data.charts).map(c => c.match
     ? `<div class="sec-check pos">✓ ${c.label} ${c.fiscal} coincide con Finviz (${formatSecValue(c.sec, c.unit)}).</div>`
     : `<div class="sec-check warn">⚠ ${c.label} ${c.fiscal}: SEC ${formatSecValue(c.sec, c.unit)} vs. Finviz ${formatSecValue(c.finviz, c.unit)} (diferencia ${c.diffPct.toFixed(1)}%). ${c.key === "eps_diluted"
-      ? "Suele deberse a un split o a una escisión posterior al 10-K (Finviz ajusta el histórico; el 10-K conserva la cifra original) o a una re-expresión."
+      ? epsMismatch(c)
       : "Suele deberse a que cada fuente define distinto los ingresos (en bancos, Finviz suma los intereses cobrados brutos; aquí se usa el ingreso neto, como en el 10-K), a una re-expresión o a una actualización pendiente."}
-      La cifra de la SEC es la que presentó la empresa.</div>`
+      La cifra de la SEC es la que presentó la empresa${c.key === "eps_diluted" && split ? ", ajustada por split" : ""}.</div>`
   ).join("");
   const stale = secIsStale(sec, Date.now())
     ? `<div class="sec-check warn">⚠ El último año fiscal disponible terminó el ${escapeHtml(sec.years[sec.years.length - 1].period_end)}: falta un 10-K más reciente, así que estas cifras son históricas.</div>`
@@ -885,7 +900,7 @@ function renderSec(sec, data) {
         <thead><tr><th>USD</th>${head}</tr></thead>
         <tbody>${rows}</tbody>
       </table></div>
-      ${checks}${stale}
+      ${splitNotes}${checks}${stale}
       <div class="analysis-footnote">
         Fuente: informes anuales 10-K que ${sec.entity_name ? escapeHtml(sec.entity_name) : "la empresa"} presenta ante la SEC
         (datos XBRL, API pública y gratuita de EDGAR). Último 10-K presentado el ${escapeHtml(filing.filed)} ·

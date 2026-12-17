@@ -388,6 +388,28 @@ test("secCrossCheck flags a real difference and skips what one source lacks", ()
   assert.deepEqual(L.secCrossCheck(secFixture(), null), []);
 });
 
+test("secSplitDetail shows the filed EPS and the operation that adjusted it", () => {
+  const eps = { key: "eps_diluted", unit: "USD/shares", values: [2.415, 35.67, 2.44, 2.03, null],
+    as_filed: [24.15, 11.89, 3.66, 2.03, null], split_ratio: ["10:1", "1:3", "3:2", null, null] };
+  assert.deepEqual(L.secSplitDetail(eps), {
+    ratios: ["10:1", "1:3", "3:2"],
+    cells: ["24.15 ÷ 10", "11.89 × 3", "3.66 ÷ 1.5", "2.03", "—"],
+  });
+  assert.equal(L.secSplitDetail({ unit: "USD/shares", values: [1] }), null); // no split: field absent
+  assert.equal(L.secSplitDetail(undefined), null);
+});
+
+test("splitLikeRatio recognizes a whole factor between two sources, nothing else", () => {
+  assert.equal(L.splitLikeRatio(73.76, 9.22), "8:1");      // SNDK
+  assert.equal(L.splitLikeRatio(-0.65, -0.162), "4:1");    // losses too
+  assert.equal(L.splitLikeRatio(7.36, 14.714), "1:2");     // HON, reverse
+  assert.equal(L.splitLikeRatio(14.51, 8.943), null);      // a real difference
+  assert.equal(L.splitLikeRatio(1.02, 1), null);
+  assert.equal(L.splitLikeRatio(-2.1, 1.05), null);        // opposite signs
+  assert.equal(L.splitLikeRatio(0, 1), null);
+  assert.equal(L.splitLikeRatio(1, 0), null);
+});
+
 test("secIsStale after ~15 months without a new fiscal year", () => {
   const sec = secFixture();
   assert.equal(L.secIsStale(sec, Date.parse("2027-06-01T00:00:00Z")), false);
@@ -416,6 +438,11 @@ test("generated SEC files are well-formed and belong to listed equities", { skip
     for (let i = 1; i < sec.years.length; i++) assert.ok(sec.years[i - 1].period_end < sec.years[i].period_end, `${t}: years not oldest-first`);
     for (const m of sec.metrics) {
       assert.equal(m.values.length, sec.years.length, `${t}/${m.key}: values misaligned with years`);
+      if (m.as_filed) {
+        assert.equal(m.as_filed.length, m.values.length, `${t}/${m.key}: as_filed misaligned`);
+        assert.equal(m.split_ratio.length, m.values.length, `${t}/${m.key}: split_ratio misaligned`);
+        assert.ok(m.split_ratio.some(Boolean) && m.split_ratio.every(r => r === null || /^\d+:\d+$/.test(r)), `${t}/${m.key}: bad split_ratio`);
+      }
       assert.ok(m.values.every(v => v === null || (typeof v === "number" && Number.isFinite(v))), `${t}/${m.key}: non-numeric value`);
     }
     assert.ok(/^https:\/\/www\.sec\.gov\/Archives\/edgar\/data\/\d+\/\d+\/$/.test(sec.latest_10k.url), `${t}: bad filing url`);

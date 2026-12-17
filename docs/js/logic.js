@@ -416,6 +416,30 @@ function formatSecValue(v, unit) {
   return v.toLocaleString("en-US");
 }
 
+// Split-adjusted EPS (scripts/generate_sec_fundamentals.py): `values` are on the newest share basis,
+// `as_filed` is what the 10-K says and `split_ratio` links them ("10:1", "1:3"; null = untouched).
+// -> { ratios: ["10:1"], cells: ["24.15 ÷ 10", "2.03"] }, or null when nothing was adjusted.
+function secSplitDetail(metric) {
+  if (!metric || !metric.as_filed || !metric.split_ratio) return null;
+  const cells = metric.as_filed.map((v, i) => {
+    const filed = formatSecValue(v, metric.unit);
+    if (!metric.split_ratio[i]) return filed;
+    const [n, d] = metric.split_ratio[i].split(":").map(Number);
+    return n >= d ? `${filed} ÷ ${n / d}` : `${filed} × ${d / n}`;
+  });
+  return { ratios: [...new Set(metric.split_ratio.filter(Boolean))], cells };
+}
+
+// "8:1" when two sources' EPS differ by (within 1%) a whole factor, as they do when only one of
+// them reflects a recent split; null otherwise. It words a warning, never adjusts a number.
+function splitLikeRatio(sec, finviz) {
+  const r = sec / finviz;
+  if (!Number.isFinite(r) || r <= 0) return null;
+  const n = Math.round(Math.max(r, 1 / r));
+  if (n < 2 || n > 100 || Math.abs(Math.max(r, 1 / r) / n - 1) > 0.01) return null;
+  return r > 1 ? `${n}:1` : `1:${n}`;
+}
+
 // Tolerances for "same number": Finviz rounds sales to $1M and EPS to 3 decimals, and may lag a
 // restatement by a few days — anything beyond these is a real difference worth showing.
 const SEC_CHECK_TOLERANCE = { revenue: 0.01, eps_diluted: 0.02 };
@@ -461,6 +485,7 @@ function secIsStale(sec, nowMs) {
 
 if (typeof module !== "undefined" && module.exports) {
   module.exports = {
+    secSplitDetail, splitLikeRatio,
     DAILY_VIEW_BARS, SMA_PERIODS, STALE_AFTER_HOURS,
     aggregatePriceBars, parseGridNumber, findColumnValue, computeAnnualizedVolatility,
     fundamentalsBreakdown, computeTrend, computeSentiment,

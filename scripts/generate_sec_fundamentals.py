@@ -32,6 +32,9 @@ What gets extracted, per company (us-gaap taxonomy, USD only):
   columns, sometimes restated), the most recently filed value wins — "as currently reported",
   which is what Finviz and the companies' own latest reports show. `first_filed` records when
   each fiscal year was first published (its original 10-K) as provenance.
+- Diluted EPS is put on one share basis, the newest filing's (see "stock splits" below): a 10-K
+  restates only ~3 years for a split, so "latest filed" alone mixes bases inside one row (KLA:
+  24.15 for FY2023, then 2.03 for FY2024). The filed figure and the factor are kept next to it.
 - Absent concepts stay null, never approximated. Banks and insurers usually tag no capex, so
   their FCF is null rather than a meaningless OCF-only figure.
 
@@ -54,11 +57,14 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import sys
 import time
 from datetime import date, datetime, timezone
+from fractions import Fraction
+from itertools import combinations
 from pathlib import Path
 
 import httpx
@@ -265,6 +271,8 @@ def extract_annual_fundamentals(facts: dict, years: int = _YEARS) -> dict:
         "concepts": ["= flujo de caja operativo - capex" if v is not None else None for v in fcf],
     })
 
+    _adjust_eps_for_splits(by_key["eps_diluted"], per_metric["eps_diluted"], ends, gaap)
+
     # The most recent 10-K: the newest filing among the anchor metric's annual entries.
     newest = _latest_filed([e for end in anchor_ends for e in anchor_entries(end)])
     return {
@@ -273,6 +281,131 @@ def extract_annual_fundamentals(facts: dict, years: int = _YEARS) -> dict:
         "metrics": metrics,
         "latest_10k": {"accession": newest["accn"], "filed": newest["filed"], "form": newest["form"]},
     }
+
+
+# -- stock splits: one share basis for the EPS row
+#
+# The factor comes from the company's own filings: after a split, every later filing restates the
+# share count of the periods it repeats, so the SAME period's weighted-average shares in two
+# consecutive filings differ by exactly the split (Booking: 33.093M in the 10-Q of 2025-04, 827M in
+# that of 2026-04 = 25:1). 10-Qs count too: they restate a split long before the next 10-K does.
+#
+# Not the split tag (_SPLIT_TAG) itself: checked over ~500 companies (2026-12) it is missing
+# (Booking, Amcor), wrong (KLA's 10-K: 10000 for a 10:1), inverted (Carvana: 0.2 for a 5:1) or dated
+# three ways for one split (Arista). It only serves to flag a split the share counts can't confirm;
+# such EPS stay as filed, with `split_unconfirmed`.
+_SHARE_CONCEPTS = (
+    "WeightedAverageNumberOfDilutedSharesOutstanding",
+    "WeightedAverageNumberOfSharesOutstandingBasic",
+)
+_SPLIT_TAG = "StockholdersEquityNoteStockSplitConversionRatio1"
+_SPLIT_FORMS = ("10-K", "10-K/A", "10-Q", "10-Q/A")
+_SPLIT_RATIOS = (
+    [Fraction(n) for n in range(2, 101)] + [Fraction(1, n) for n in range(2, 101)]
+    + [Fraction(5, 4), Fraction(4, 3), Fraction(3, 2), Fraction(5, 3), Fraction(5, 2)]
+)
+# Share counts are filed rounded (to thousands or millions), hence "exactly" within 0.5%. A change
+# that hits no ratio (a merger recast, a x1000 scale slip) is not a split. Under 10% no split fits,
+# so the two filings share one basis — which is what pins down WHEN a split happened.
+_SPLIT_RATIO_TOLERANCE = 0.005
+_SAME_BASIS_TOLERANCE = 0.10
+
+
+def _as_split_ratio(value: float) -> Fraction | None:
+    best = min(_SPLIT_RATIOS, key=lambda r: abs(value / float(r) - 1))
+    return best if abs(value / float(best) - 1) <= _SPLIT_RATIO_TOLERANCE else None
+
+
+def _by_period(gaap: dict, concept: str, unit: str) -> dict[tuple[str, str], dict[tuple[str, str], float]]:
+    """(start, end) -> {(filed, accession): value}, 10-K and 10-Q durations of any length."""
+    out: dict[tuple[str, str], dict[tuple[str, str], float]] = {}
+    for e in gaap.get(concept, {}).get("units", {}).get(unit, []):
+        if "start" in e and e.get("form") in _SPLIT_FORMS:
+            out.setdefault((e["start"], e["end"]), {})[(e["filed"], e["accn"])] = e["val"]
+    return out
+
+
+def find_splits(gaap: dict) -> tuple[list[tuple[str, str, Fraction]], list[str]]:
+    """([(last filing date before the split, first filing date restated for it, ratio)], dates of
+    splits the share counts don't confirm). Ratio 10 = 10:1, 1/3 = a 1:3 reverse split."""
+    restated: set[tuple[str, str, Fraction]] = set()
+    same_basis: set[tuple[str, str]] = set()
+    eps = _by_period(gaap, "EarningsPerShareDiluted", "USD/shares")
+    for concept in _SHARE_CONCEPTS:
+        for period, by_filing in _by_period(gaap, concept, "shares").items():
+            filings = sorted(by_filing)
+            for old, new in zip(filings, filings[1:]):
+                if old[0] == new[0] or by_filing[old] <= 0 or by_filing[new] <= 0:
+                    continue
+                change = by_filing[new] / by_filing[old]
+                if abs(change - 1) < _SAME_BASIS_TOLERANCE:
+                    same_basis.add((old[0], new[0]))
+                    continue
+                # Shares moved but EPS didn't: a tagging slip in the share count, not a split.
+                eps_old, eps_new = (eps.get(period, {}).get(f) for f in (old, new))
+                if eps_old is not None and eps_old == eps_new and abs(eps_old) >= 0.1:
+                    continue
+                ratio = _as_split_ratio(change)
+                if ratio is not None:
+                    restated.add((old[0], new[0], ratio))
+
+    # Several periods witness each split, each within its own pair of filing dates: the split lies
+    # where those windows overlap. Smallest ratios first, so that a window holding two splits
+    # (Copart: 2:1 twice within a year, seen once as 4:1) is recognized as their product.
+    splits: list[list] = []
+    for before, after, ratio in sorted(restated, key=lambda o: (abs(math.log(o[2])), o[1], o[0])):
+        overlapping = [s for s in splits if max(s[0], before) < min(s[1], after)]
+        witnessed = next((combo for size in (1, 2) for combo in combinations(overlapping, size)
+                          if math.prod(s[2] for s in combo) == ratio), None)
+        if witnessed is None:
+            splits.append([before, after, ratio])
+            continue
+        for s in witnessed:
+            s[0], s[1] = max(s[0], before), min(s[1], after)
+
+    unconfirmed = []
+    for before, after in sorted(same_basis):
+        for s in list(splits):
+            if before <= s[0] and s[1] <= after:  # another period says nothing changed: not proven
+                splits.remove(s)
+                unconfirmed.append(s[1])
+            elif before <= s[0] < after:
+                s[0] = after
+            elif before < s[1] <= after:
+                s[1] = before
+    # Only tags dated to a day: one spanning a quarter just repeats an old or unrelated ratio (CoStar
+    # still tags its 2021 split in 2025).
+    for entries in gaap.get(_SPLIT_TAG, {}).get("units", {}).values():
+        unconfirmed += [e["end"] for e in entries
+                        if "start" not in e and e.get("form") in _SPLIT_FORMS and e["val"] > 0 and _as_split_ratio(e["val"])]
+    return sorted((s[0], s[1], s[2]) for s in splits), sorted(set(unconfirmed))
+
+
+def _adjust_eps_for_splits(metric: dict, by_concept: dict, ends: list[str], gaap: dict) -> None:
+    """Restates metric["values"] on the newest filing's share basis: filed EPS / split ratio. When
+    anything changes, adds `as_filed` (the filed values) and `split_ratio` ("10:1" per year, null
+    where no adjustment applies). `split_unconfirmed` is the date of a split reported after a
+    year's figure was filed whose ratio couldn't be confirmed; that year is left as filed."""
+    splits, unconfirmed = find_splits(gaap)
+    as_filed, ratios, flagged = metric["values"], [], []
+    for value, concept, end in zip(as_filed, metric["concepts"], ends):
+        if value is None:
+            ratios.append(None)
+            continue
+        filed = _latest_filed(by_concept[concept][end])["filed"]
+        unclear = [after for before, after, _ in splits if before < filed < after]
+        later = [ratio for before, _, ratio in splits if filed <= before]
+        if not later:
+            unclear += [day for day in unconfirmed if day > filed]
+        if unclear:
+            flagged.append(max(unclear))
+        ratios.append(math.prod(later) if later and not unclear else None)
+    if any(ratios):
+        metric["values"] = [v if r is None else round(v / float(r), 4) for v, r in zip(as_filed, ratios)]
+        metric["as_filed"] = as_filed
+        metric["split_ratio"] = [None if r is None else f"{r.numerator}:{r.denominator}" for r in ratios]
+    if flagged:
+        metric["split_unconfirmed"] = max(flagged)
 
 
 def parse_company_tickers(payload: dict) -> dict[str, list[tuple[int, str]]]:

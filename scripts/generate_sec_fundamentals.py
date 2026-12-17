@@ -320,7 +320,7 @@ def extract_annual_fundamentals(facts: dict, years: int = _YEARS) -> dict:
 
     by_key = {m["key"]: m for m in metrics}
     ocf, capex = by_key["operating_cash_flow"]["values"], by_key["capex"]["values"]
-    fcf = [o - c if o is not None and c is not None else None for o, c in zip(ocf, capex)]
+    fcf = [o - c if o is not None and c is not None else None for o, c in zip(ocf, capex, strict=True)]
     capex_idx = next(i for i, m in enumerate(metrics) if m["key"] == "capex")
     metrics.insert(capex_idx + 1, {
         "key": "free_cash_flow", "label": "Flujo de caja libre", "unit": "USD", "values": fcf,

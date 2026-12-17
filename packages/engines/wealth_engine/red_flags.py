@@ -13,7 +13,6 @@ from enum import StrEnum
 
 from pydantic import BaseModel
 
-from packages.quant_core.results import MetricResult, MetricStatus
 
 ALL_RED_FLAG_CODES = (
     "EARNINGS_FCF_DIVERGENCE",

@@ -28,6 +28,9 @@ What gets extracted, per company (us-gaap taxonomy, USD only):
   (Berkshire: Revenues 371B vs. contract revenue 247B), otherwise the largest of several partial
   measures, including bank net revenue (net interest + non-interest income), since contract
   revenue alone misses a bank's interest and a REIT's rent.
+  Either pick is then checked against the same 10-K's income statement (profit + costs =
+  revenue): a "total" that is really one segment's revenue is replaced by the tag that adds up
+  (NetApp: Revenues $6.24B is its Hybrid Cloud segment; the company's revenue is $6.93B).
 - When several filings report the same period (the original 10-K, then next years' comparative
   columns, sometimes restated), the most recently filed value wins — "as currently reported",
   which is what Finviz and the companies' own latest reports show. `first_filed` records when
@@ -121,6 +124,30 @@ _BANK_REVENUE_NOTE = "= InterestIncomeExpenseNet + NoninterestIncome"
 _REVENUE_INCL_TAX = "RevenueFromContractWithCustomerIncludingAssessedTax"
 _REVENUE_EXCL_TAX = "RevenueFromContractWithCustomerExcludingAssessedTax"
 
+# 3. Check against the income statement. Some filers also tag `Revenues` on a segment
+#    subtotal (NetApp's Hybrid Cloud, $6.24B of $6.93B; BlackRock; Ares) or on revenue before
+#    intersegment eliminations (Hasbro, $5.37B vs. $4.70B). companyfacts doesn't say which
+#    statement a value came from, but the filing's own arithmetic does: when the pick breaks every
+#    identity below and another tagged figure satisfies one EXACTLY, that figure is the revenue.
+#    Nothing is computed into the output — the identities only choose between tagged values. With
+#    no identity available (costs tagged line by line, e.g. Republic Services) the pick stands.
+# Each identity is [(sign, concept), ...] summing to total revenue.
+_PRETAX_INCOME = ("IncomeLossFromContinuingOperationsBeforeIncomeTaxes"
+                  "ExtraordinaryItemsNoncontrollingInterest")
+_TOTAL_REVENUE_IDENTITIES = [
+    [(1, "OperatingIncomeLoss"), (1, "CostsAndExpenses")],
+    [(1, "OperatingIncomeLoss"), (1, "OperatingExpenses")],  # when that tag holds ALL costs
+    [(1, _PRETAX_INCOME), (1, "OperatingExpenses"), (-1, "NonoperatingIncomeExpense")],  # Ares
+]
+# Gross profit can leave out minor non-merchandise revenue (Dollar Tree: $19.40B of net sales in
+# $19.41B of total revenue), so these only overrule a SMALLER pick, never a larger one.
+_NET_SALES_IDENTITIES = [
+    [(1, "GrossProfit"), (1, "CostOfRevenue")],
+    [(1, "GrossProfit"), (1, "CostOfGoodsAndServicesSold")],
+]
+_IDENTITY_CONCEPTS = sorted({
+    c for identity in _TOTAL_REVENUE_IDENTITIES + _NET_SALES_IDENTITIES for _, c in identity})
+
 # (key, Spanish label, concept priority list, unit, "duration" | "instant"). "revenue" lists every
 # concept it may read; its selection rule is _resolve_revenue, not list order.
 METRICS: list[tuple[str, str, list[str], str, str]] = [
@@ -193,8 +220,23 @@ def _value(by_concept: dict[str, dict[str, list[dict]]], concept: str, end: str)
     return _latest_filed(entries)["val"] if entries else None
 
 
-def _resolve_revenue(by_concept: dict[str, dict[str, list[dict]]], end: str) -> tuple[float | None, str | None]:
-    """(value, concept or formula) for one fiscal year; rules documented at _REVENUE_TOTALS."""
+def _identity_values(
+    by_concept: dict[str, dict[str, list[dict]]], identities: list[list[tuple[int, str]]], end: str,
+) -> set[float]:
+    """What each identity adds up to for one fiscal year; those missing a concept are skipped."""
+    sums = set()
+    for identity in identities:
+        parts = [(sign, _value(by_concept, concept, end)) for sign, concept in identity]
+        if all(v is not None for _, v in parts):
+            sums.add(sum(sign * v for sign, v in parts))
+    return sums
+
+
+def _resolve_revenue(
+    by_concept: dict[str, dict[str, list[dict]]], statement: dict[str, dict[str, list[dict]]], end: str,
+) -> tuple[float | None, str | None]:
+    """(value, concept or formula) for one fiscal year; rules documented at _REVENUE_TOTALS.
+    `statement` holds the _IDENTITY_CONCEPTS entries."""
     partials = [(v, c) for c in _REVENUE_PARTIALS if (v := _value(by_concept, c, end)) is not None]
     nii, nonii = _value(by_concept, _BANK_NET_INTEREST, end), _value(by_concept, _BANK_NONINTEREST, end)
     if nii is not None and nonii is not None:
@@ -204,10 +246,23 @@ def _resolve_revenue(by_concept: dict[str, dict[str, list[dict]]], end: str) -> 
         if incl is not None:
             partials.append((incl, _REVENUE_INCL_TAX))
     best_partial = max(partials, key=lambda vc: vc[0]) if partials else None
-    total = next(((v, c) for c in _REVENUE_TOTALS if (v := _value(by_concept, c, end)) is not None), None)
-    if total and (best_partial is None or total[0] >= _REVENUE_TOTAL_MIN_SHARE * best_partial[0]):
-        return total
-    return best_partial or (None, None)
+    totals = [(v, c) for c in _REVENUE_TOTALS if (v := _value(by_concept, c, end)) is not None]
+    if totals and (best_partial is None or totals[0][0] >= _REVENUE_TOTAL_MIN_SHARE * best_partial[0]):
+        pick = totals[0]
+    elif best_partial:
+        pick = best_partial
+    else:
+        return None, None
+
+    total_revenue = _identity_values(statement, _TOTAL_REVENUE_IDENTITIES, end)
+    net_sales = _identity_values(statement, _NET_SALES_IDENTITIES, end)
+    if pick[0] in total_revenue | net_sales:
+        return pick
+    return next(
+        (vc for vc in totals + partials
+         if vc[0] in total_revenue or (vc[0] in net_sales and vc[0] > pick[0])),
+        pick,
+    )
 
 
 def extract_annual_fundamentals(facts: dict, years: int = _YEARS) -> dict:
@@ -222,6 +277,7 @@ def extract_annual_fundamentals(facts: dict, years: int = _YEARS) -> dict:
     }
     for concept in (_BANK_NET_INTEREST, _BANK_NONINTEREST):
         per_metric["revenue"][concept] = _annual_entries(gaap, concept, "USD", "duration")
+    statement = {c: _annual_entries(gaap, c, "USD", "duration") for c in _IDENTITY_CONCEPTS}
 
     anchor_key, anchor_ends = None, []
     for key in _ANCHOR_METRICS:
@@ -246,7 +302,7 @@ def extract_annual_fundamentals(facts: dict, years: int = _YEARS) -> dict:
         values, used = [], []
         for end in ends:
             if key == "revenue":
-                value, concept_used = _resolve_revenue(per_metric[key], end)
+                value, concept_used = _resolve_revenue(per_metric[key], statement, end)
             else:
                 value, concept_used = next(
                     ((v, c) for c in concepts if (v := _value(per_metric[key], c, end)) is not None),

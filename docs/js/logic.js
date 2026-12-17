@@ -193,8 +193,11 @@ function computeSentiment(data) {
       + "la parte de valoración de esta señal (ver sección “Análisis” arriba) — se "
       + "omite en vez de mostrar algo poco confiable.";
   }
-  // Composite ranges roughly -8..+8 (fundamentals ±6, trend ±2) -> 0..100% gauge position.
-  const gaugePct = composite === null ? 50 : Math.max(0, Math.min(100, ((composite + 8) / 16) * 100));
+  // Composite ranges -span..+span: fundamentals ±(metrics actually compared — 6 normally, fewer
+  // when a metric is missing, e.g. no P/E for a loss-maker) plus trend ±2. Mapped to 0..100%.
+  // A fixed ±8 used to put a 5-metric stock's marker off-center for the same score.
+  const span = (fBreakdown ? fBreakdown.reasons.length : 6) + 2;
+  const gaugePct = composite === null ? 50 : Math.max(0, Math.min(100, ((composite + span) / (2 * span)) * 100));
 
   // Plain-language explanation of WHY this particular verdict came out, referencing the actual
   // score and the +3/-3 thresholds — not just "trust the badge".
@@ -205,13 +208,13 @@ function computeSentiment(data) {
     const neutral = reasons.filter(r => r.contribution === 0).length;
     const tally = `${favor} a favor, ${contra} en contra${neutral ? `, ${neutral} neutral(es)` : ""}`;
     if (badge.label === "COMPRAR") {
-      verdictExplanation = `Puntaje compuesto: ${composite >= 0 ? "+" : ""}${composite} (rango posible -8 a +8). `
+      verdictExplanation = `Puntaje compuesto: ${composite >= 0 ? "+" : ""}${composite} (rango posible -${span} a +${span}). `
         + `Salió COMPRAR porque ${tally}, y el total llegó a +3 o más, el umbral que usa esta señal para sugerir compra.`;
     } else if (badge.label === "VENDER") {
-      verdictExplanation = `Puntaje compuesto: ${composite} (rango posible -8 a +8). `
+      verdictExplanation = `Puntaje compuesto: ${composite} (rango posible -${span} a +${span}). `
         + `Salió VENDER porque ${tally}, y el total cayó a -3 o menos, el umbral que usa esta señal para sugerir venta.`;
     } else {
-      verdictExplanation = `Puntaje compuesto: ${composite >= 0 ? "+" : ""}${composite} (rango posible -8 a +8). `
+      verdictExplanation = `Puntaje compuesto: ${composite >= 0 ? "+" : ""}${composite} (rango posible -${span} a +${span}). `
         + `Salió MANTENER porque ${tally}, y el total quedó entre -2 y +2 — ni suficientemente positivo `
         + `(se necesita +3 o más para COMPRAR) ni suficientemente negativo (se necesita -3 o menos para VENDER).`;
     }
@@ -420,14 +423,29 @@ function formatSecValue(v, unit) {
 // restatement by a few days — anything beyond these is a real difference worth showing.
 const SEC_CHECK_TOLERANCE = { revenue: 0.01, eps_diluted: 0.02 };
 
-// Compares the SEC's latest fiscal year with Finviz's annual bar carrying the same year label
-// (both label a fiscal year by the calendar year it ends in). Returns one row per metric that
+// Finviz's annual-bar label for a fiscal year ending on `periodEnd` (YYYY-MM-DD). Finviz names a
+// fiscal year that ends between January and May after the calendar year it STARTED in: NVDA's
+// year ended 2026-01-25 is Finviz "2025", ORCL's ended 2026-05-31 is "2025", and 52/53-week years
+// ending in the first days of January (LDOS 2026-01-02) are "2025" too. Years ending June-December
+// keep their end year (MSFT June, V September, AAPL September). Checked against every docs/data
+// ticker with a 10-K (2026-12-16): the old "end year" rule silently matched nothing for 50 of 505
+// of them, all with January-May year ends.
+function finvizFiscalLabel(periodEnd) {
+  const year = Number(String(periodEnd).slice(0, 4));
+  const month = Number(String(periodEnd).slice(5, 7));
+  if (!Number.isFinite(year) || !Number.isFinite(month)) return null;
+  return String(month <= 5 ? year - 1 : year);
+}
+
+// Compares the SEC's latest fiscal year with Finviz's annual bar for the same fiscal year (see
+// finvizFiscalLabel for how the two sources' labels line up). Returns one row per metric that
 // both sources have for that year; [] when they share none. Purely informational: it never
 // changes either source's numbers.
 function secCrossCheck(sec, charts) {
   if (!sec || sec.status !== "ok" || !charts || !sec.years || sec.years.length === 0) return [];
   const last = sec.years.length - 1;
-  const year = sec.years[last].label.replace(/^FY/, "");
+  const year = finvizFiscalLabel(sec.years[last].period_end);
+  if (!year) return [];
   const checks = [
     { key: "revenue", label: "Ingresos", chart: "sales", scale: 1e6 }, // Finviz sales are in $mm
     { key: "eps_diluted", label: "BPA diluido", chart: "eps", scale: 1 },
@@ -466,6 +484,6 @@ if (typeof module !== "undefined" && module.exports) {
     fundamentalsBreakdown, computeTrend, computeSentiment,
     sma, smaSeriesForView, formatBarLabel, formatVolume, normalizeText, searchTickers, tickerFromHash, parseRoute, routeHash,
     escapeHtml, dataFreshness, rebasedComparison,
-    SEC_CHECK_TOLERANCE, SEC_STALE_AFTER_DAYS, formatSecValue, secCrossCheck, secIsStale,
+    SEC_CHECK_TOLERANCE, SEC_STALE_AFTER_DAYS, formatSecValue, finvizFiscalLabel, secCrossCheck, secIsStale,
   };
 }

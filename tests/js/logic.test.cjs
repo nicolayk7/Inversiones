@@ -424,3 +424,72 @@ test("generated SEC files are well-formed and belong to listed equities", { skip
   }
   assert.ok(ok > files.length * 0.8, `only ${ok}/${files.length} SEC files have 10-K data`);
 });
+
+// -- 2026-12-16 fixes: fiscal-year pairing with Finviz, and the gauge's real range --------------
+
+test("finvizFiscalLabel: January-May year ends take the year before, June-December their own", () => {
+  assert.equal(L.finvizFiscalLabel("2026-01-25"), "2025"); // NVDA
+  assert.equal(L.finvizFiscalLabel("2026-01-02"), "2025"); // LDOS 52/53-week year
+  assert.equal(L.finvizFiscalLabel("2026-05-31"), "2025"); // ORCL
+  assert.equal(L.finvizFiscalLabel("2026-06-30"), "2026"); // MSFT
+  assert.equal(L.finvizFiscalLabel("2026-09-26"), "2026"); // AAPL
+  assert.equal(L.finvizFiscalLabel("2026-12-31"), "2026");
+  assert.equal(L.finvizFiscalLabel("garbage"), null);
+});
+
+test("secCrossCheck pairs a January fiscal year with Finviz's previous-year label (NVDA)", () => {
+  const sec = secFixture({
+    years: [{ label: "FY2025", period_end: "2025-01-26" }, { label: "FY2026", period_end: "2026-01-25" }],
+    metrics: [
+      { key: "revenue", unit: "USD", values: [130497e6, 215938e6] },
+      { key: "eps_diluted", unit: "USD/shares", values: [2.94, 4.9] },
+    ],
+  });
+  const charts = {
+    sales: { annual: [{ name: "2024", value: 130497 }, { name: "2025", value: 215938 }, { name: "TTM", value: 361807, isOutlined: true }] },
+    eps: { annual: [{ name: "2025", value: 4.898 }] },
+  };
+  const rows = L.secCrossCheck(sec, charts);
+  assert.deepEqual(rows.map(r => [r.key, r.fiscal, r.match]), [["revenue", "FY2026", true], ["eps_diluted", "FY2026", true]]);
+});
+
+test("gauge spans the metrics actually compared: 5 metrics + trend = -7..+7", () => {
+  const five = ["P/S", "EV/EBITDA", "ROE", "Margen bruto", "Margen operativo"];
+  const base = {
+    price_history: makeDailyBars("2026-01-01", "2026-08-20", 100, 101), // flat-ish: momentum 0
+    columns: columns({ "RSI (14)": "50", "52W High": "130 -30.00%", "52W Low": "70 40.00%" }), // trend 0
+  };
+  const neutral = L.computeSentiment({ ...base, analysis: { type: "equity",
+    comparisons: five.map(metric => ({ metric, read: "en línea con la mediana del sector" })) } });
+  assert.equal(neutral.gaugePct, 50);
+  assert.match(neutral.verdictExplanation, /rango posible -7 a \+7/);
+  const best = L.computeSentiment({
+    price_history: makeDailyBars("2026-01-01", "2026-08-20", 100, 130),
+    columns: columns({ "RSI (14)": "55", "52W High": "130 -1.00%", "52W Low": "70 60.00%" }),
+    analysis: { type: "equity", comparisons: five.map(metric => ({ metric,
+      read: metric.startsWith("P/") || metric.startsWith("EV") ? "más barato que la mediana del sector" : "por encima de la mediana del sector" })) },
+  });
+  assert.equal(best.gaugePct, 100); // +7 of 7 — the old fixed ±8 scale left it at 93.75%
+});
+
+test("negative-multiple reading from the generator counts 0, not +1", () => {
+  const b = L.fundamentalsBreakdown({ type: "equity", comparisons: [
+    { metric: "EV/EBITDA", read: "no comparable (múltiplo negativo o cero: utilidades/EBITDA no positivos)" },
+    { metric: "P/S", read: "sin referencia (mediana del sector es 0 o negativa)" },
+  ] });
+  assert.deepEqual(b.reasons.map(r => r.contribution), [0, 0]);
+});
+
+test("real data: (almost) every 10-K pairs with a Finviz fiscal year", { skip: !hasSec && "no docs/data/sec" }, () => {
+  let ok = 0, unpaired = [];
+  for (const f of fs.readdirSync(SEC_DIR).filter(f => f.endsWith(".json"))) {
+    const sec = JSON.parse(fs.readFileSync(path.join(SEC_DIR, f), "utf8"));
+    if (sec.status !== "ok") continue;
+    ok++;
+    const data = JSON.parse(fs.readFileSync(path.join(DATA_DIR, f), "utf8"));
+    if (L.secCrossCheck(sec, data.charts).length === 0) unpaired.push(f.slice(0, -5));
+  }
+  // Was 50/505 before finvizFiscalLabel (every January-May fiscal year end). Allow a little slack
+  // for tickers whose charts genuinely lack the year, not a systematic miss.
+  assert.ok(unpaired.length <= ok * 0.01, `${unpaired.length}/${ok} unpaired: ${unpaired.slice(0, 20).join(" ")}`);
+});

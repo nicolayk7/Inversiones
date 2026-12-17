@@ -119,6 +119,120 @@ def test_eps_reads_the_per_share_unit():
     assert _metric(gen.extract_annual_fundamentals(facts), "eps_diluted")["values"] == [1.23]
 
 
+# -- EPS on one share basis across stock splits --------------------------------------------------
+
+
+def _filed(start, end, val, filed, form="10-Q"):
+    return {"start": start, "end": end, "val": val, "filed": filed, "form": form, "accn": f"acc-{filed}"}
+
+
+def _split_facts(eps, shares, basic=(), tags=()):
+    """Net income anchors the fiscal years `eps` covers; the rest is what find_splits reads."""
+    facts = _facts(
+        NetIncomeLoss=[{**e, "val": 100} for e in eps],
+        EarningsPerShareDiluted=("USD/shares", list(eps)),
+        WeightedAverageNumberOfDilutedSharesOutstanding=("shares", list(shares)),
+        WeightedAverageNumberOfSharesOutstandingBasic=("shares", list(basic)),
+    )
+    if tags:
+        facts["facts"]["us-gaap"][gen._SPLIT_TAG] = {"units": {"pure": list(tags)}}
+    return facts
+
+
+def _eps(facts):
+    return _metric(gen.extract_annual_fundamentals(facts), "eps_diluted")
+
+
+_Y = {y: (f"{y - 1}-07-01", f"{y}-06-30") for y in range(2020, 2030)}
+_Q1 = {y: (f"{y}-01-01", f"{y}-03-31") for y in range(2020, 2030)}
+
+
+def test_years_a_later_10k_no_longer_restates_are_put_on_its_share_basis():
+    # KLA: the FY2026 10-K restates FY2024-26 for the 10:1; FY2023 was last filed before it.
+    eps = [_filed(*_Y[2023], 24.15, "2025-08-08", "10-K"), _filed(*_Y[2024], 20.28, "2025-08-08", "10-K"),
+           _filed(*_Y[2024], 2.03, "2026-08-06", "10-K"), _filed(*_Y[2026], 3.66, "2026-08-06", "10-K")]
+    shares = [_filed(*_Y[2024], 136187000, "2025-08-08", "10-K"), _filed(*_Y[2024], 1361869000, "2026-08-06", "10-K")]
+    metric = _eps(_split_facts(eps, shares))
+    assert metric["values"] == [2.415, 2.03, 3.66]
+    assert metric["as_filed"] == [24.15, 2.03, 3.66]
+    assert metric["split_ratio"] == ["10:1", None, None]
+    assert "split_unconfirmed" not in metric
+
+
+def test_split_after_the_last_10k_comes_from_the_10qs():
+    # Booking: rounded to thousands before, millions after (24.99). The 10-K sits between the two
+    # 10-Qs; only the year it repeats unchanged proves it predates the split.
+    eps = [_filed(*_Y[2024], 117.4, "2025-02-20", "10-K"), _filed(*_Y[2024], 117.4, "2026-02-18", "10-K"),
+           _filed(*_Y[2025], 165.57, "2026-02-18", "10-K")]
+    quarters = [_filed(*_Q1[2025], 33093000, "2025-04-29"), _filed(*_Q1[2025], 827000000, "2026-04-28")]
+    annual = [_filed(*_Y[2024], 34000000, "2025-02-20", "10-K"), _filed(*_Y[2024], 34000000, "2026-02-18", "10-K")]
+    metric = _eps(_split_facts(eps, quarters + annual))
+    assert metric["values"] == [4.696, 6.6228]
+    assert metric["split_ratio"] == ["25:1", "25:1"]
+
+    # Without that proof the 10-K could be on either side: left as filed, and flagged.
+    metric = _eps(_split_facts(eps, quarters))
+    assert metric["values"] == [117.4, 165.57]
+    assert "split_ratio" not in metric
+    assert metric["split_unconfirmed"] == "2026-04-28"
+
+
+def test_reverse_split_multiplies_and_losses_keep_their_sign():
+    eps = [_filed(*_Y[2025], -1.86, "2025-08-17", "10-K")]
+    shares = [_filed(*_Q1[2025], 419900000, "2025-05-06"), _filed(*_Q1[2025], 139900000, "2026-05-03"),
+              _filed(*_Q1[2024], 420000000, "2025-05-06"), _filed(*_Q1[2024], 420000000, "2025-11-06")]
+    metric = _eps(_split_facts(eps, shares))
+    assert (metric["values"], metric["split_ratio"]) == ([-5.58], ["1:3"])
+
+
+def test_successive_splits_compound_per_year():
+    eps = [_filed(*_Y[2022], 36.0, "2022-08-20", "10-K"), _filed(*_Y[2023], 15.0, "2024-08-20", "10-K"),
+           _filed(*_Y[2025], 6.0, "2026-08-20", "10-K")]
+    shares = [_filed(*_Q1[2023], 1000, "2023-05-01"), _filed(*_Q1[2023], 3000, "2024-05-01"),
+              _filed(*_Q1[2025], 3000, "2025-05-01"), _filed(*_Q1[2025], 9000, "2026-05-01")]
+    metric = _eps(_split_facts(eps, shares))
+    assert metric["split_ratio"] == ["9:1", "3:1", None]
+    assert metric["values"] == [4.0, 5.0, 6.0]
+
+
+def test_two_splits_seen_once_as_their_product_are_not_counted_twice():
+    # Copart: 2:1 in 2022-11 and in 2023-08; one period jumps 4x between its two filings.
+    shares = [_filed(*_Q1[2021], 100, "2021-11-19"), _filed(*_Q1[2021], 200, "2022-11-17"),
+              _filed(*_Q1[2022], 100, "2022-09-27"), _filed(*_Q1[2022], 400, "2023-09-28"),
+              _filed(*_Q1[2023], 200, "2023-05-18"), _filed(*_Q1[2023], 400, "2024-05-23")]
+    splits, unconfirmed = gen.find_splits(_split_facts([], shares)["facts"]["us-gaap"])
+    assert [r for _, _, r in splits] == [2, 2]
+    assert unconfirmed == []
+
+
+def test_share_changes_that_are_not_splits_adjust_nothing():
+    eps = [_filed(*_Y[2024], 5.0, "2024-08-01", "10-K"), _filed(*_Y[2025], 6.0, "2025-08-01", "10-K")]
+    def pair(before, after):
+        return [_filed(*_Q1[2025], before, "2025-09-01"), _filed(*_Q1[2025], after, "2026-09-01")]
+    for shares in (pair(100000, 104100),         # if-converted restatement (AT&T)
+                   pair(100000, 348100),         # merger recast (EchoStar)
+                   pair(327000, 327000000)):     # thousands vs. units
+        metric = _eps(_split_facts(eps, shares))
+        assert metric["values"] == [5.0, 6.0]
+        assert "as_filed" not in metric and "split_unconfirmed" not in metric
+    # A clean 10x in the share count while that period's EPS stays put: a tagging slip.
+    slip = _split_facts(eps + [_filed(*_Q1[2025], 1.5, "2025-09-01"), _filed(*_Q1[2025], 1.5, "2026-09-01")],
+                        pair(100000, 1000000))
+    assert _eps(slip)["values"] == [5.0, 6.0]
+
+
+def test_split_known_only_from_its_tag_is_flagged_never_applied():
+    # Carvana: no pre-split quarterly shares to compare, and the tag says 0.2 for a 5:1.
+    eps = [_filed(*_Y[2025], 8.45, "2026-02-18", "10-K")]
+    tag = {"end": "2026-05-08", "val": 0.2, "filed": "2026-07-29", "form": "10-Q", "accn": "t"}
+    metric = _eps(_split_facts(eps, [], tags=[tag]))
+    assert metric["values"] == [8.45]
+    assert metric["split_unconfirmed"] == "2026-05-08"
+    # Already reflected in the 10-K, dated to a whole quarter, or not a split ratio: no flag.
+    for other in ({**tag, "end": "2025-12-01"}, {**tag, "start": "2026-04-01"}, {**tag, "val": 10000}, {**tag, "val": 1}):
+        assert "split_unconfirmed" not in _eps(_split_facts(eps, [], tags=[other]))
+
+
 def test_falls_back_to_revenue_periods_when_net_income_is_absent():
     facts = _facts(Revenues=[_fy("2025-12-31", 300, "2026-02-01")])
     result = gen.extract_annual_fundamentals(facts)

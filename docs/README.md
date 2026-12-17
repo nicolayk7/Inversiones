@@ -55,6 +55,11 @@ a cross-check of the latest year's revenue and EPS against Finviz's annual bars.
 that file 20-F instead of 10-K get a note explaining the gap; ETFs get no section. Extraction rules
 (concept fallbacks, how restatements and fiscal years are handled) are in the script's docstring.
 
+Diluted EPS is shown split-adjusted, every year on the share basis of the company's newest filing,
+with the 10-K's own figure and the factor in the row below. The factor is read from the filings (the
+same period's share count before and after the split), never estimated: a split they can't confirm
+leaves the EPS as filed, with a warning.
+
 SEC asks automated clients to identify themselves: set a repository variable
 `SEC_EDGAR_USER_AGENT` (Settings -> Secrets and variables -> Actions -> Variables) to something
 like `Nicolas Invest site you@example.com`. Without it the script sends a generic User-Agent,

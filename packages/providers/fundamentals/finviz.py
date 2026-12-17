@@ -304,7 +304,7 @@ def _parse_charts(body: str) -> dict[str, dict[str, list[dict]]] | None:
     result: dict[str, dict[str, list[dict]]] = {}
     for cadence in ("annual", "quarterly"):
         series_list = raw.get(cadence, {}).get("values", [])
-        for name, series in zip(_CHART_SERIES_ORDER, series_list):
+        for name, series in zip(_CHART_SERIES_ORDER, series_list, strict=False):  # fewer series is fine
             result.setdefault(name, {})[cadence] = series
     return result or None
 

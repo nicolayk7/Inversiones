@@ -207,6 +207,61 @@ def test_utility_revenue_and_a_partial_revenues_tag():
     assert _metric(gen.extract_annual_fundamentals(partial_revenues), "revenue")["values"] == [900]
 
 
+_PRETAX = "IncomeLossFromContinuingOperationsBeforeIncomeTaxesExtraordinaryItemsNoncontrollingInterest"
+
+
+def _revenue_for(**values):
+    """Resolved (value, concept) for one fiscal year in which each concept was filed once."""
+    end, filed = "2025-12-31", "2026-02-15"
+    facts = _facts(NetIncomeLoss=[_fy(end, 1, filed)],
+                   **{concept: [_fy(end, v, filed)] for concept, v in values.items()})
+    revenue = _metric(gen.extract_annual_fundamentals(facts), "revenue")
+    return revenue["values"][0], revenue["concepts"][0]
+
+
+_CONTRACT = "RevenueFromContractWithCustomerExcludingAssessedTax"
+
+
+def test_segment_subtotal_tagged_as_revenues_loses_to_the_income_statement_total():
+    # NetApp FY2026 10-K: Revenues is the Hybrid Cloud segment; gross profit + cost = the total.
+    assert _revenue_for(Revenues=6237, GrossProfit=4899, CostOfGoodsAndServicesSold=2026,
+                        **{_CONTRACT: 6925}) == (6925, _CONTRACT)
+    # BlackRock 2024: no gross profit; OperatingExpenses holds all costs.
+    assert _revenue_for(Revenues=12794, OperatingIncomeLoss=7574, OperatingExpenses=12833,
+                        **{_CONTRACT: 20407}) == (20407, _CONTRACT)
+    # Ares: no operating income either; pre-tax income net of non-operating items.
+    assert _revenue_for(Revenues=4756, OperatingExpenses=4709, NonoperatingIncomeExpense=394,
+                        **{_PRETAX: 1286, _CONTRACT: 5601}) == (5601, _CONTRACT)
+
+
+def test_revenue_before_intersegment_eliminations_loses_to_the_net_total():
+    assert _revenue_for(Revenues=5366, OperatingIncomeLoss=-300, CostsAndExpenses=5001,  # Hasbro-style
+                        **{_CONTRACT: 4701}) == (4701, _CONTRACT)
+
+
+def test_income_statement_confirms_a_total_below_contract_revenue():
+    # Williams-style: derivative losses net into Revenues, so it is smaller and still right.
+    assert _revenue_for(Revenues=11950, OperatingIncomeLoss=4000, CostsAndExpenses=7950,
+                        **{_CONTRACT: 14899}) == (11950, "Revenues")
+    # ... even below half of contract revenue (EQT 2021), which the size rule alone rejects.
+    assert _revenue_for(Revenues=3065, OperatingIncomeLoss=-1400, CostsAndExpenses=4465,
+                        **{_CONTRACT: 6804}) == (3065, "Revenues")
+
+
+def test_gross_profit_never_overrules_a_larger_total():
+    # Dollar Tree: gross profit is on net sales, total revenue adds a little other revenue.
+    assert _revenue_for(Revenues=19412, GrossProfit=7000, CostOfGoodsAndServicesSold=12396,
+                        **{_CONTRACT: 19396}) == (19412, "Revenues")
+
+
+def test_revenue_pick_stands_when_no_identity_matches_a_tagged_value():
+    # OperatingExpenses that leaves out cost of sales adds up to no tagged revenue: ignored, and
+    # the sum itself is never published.
+    assert _revenue_for(Revenues=900, OperatingIncomeLoss=100, OperatingExpenses=300,
+                        **{_CONTRACT: 950}) == (900, "Revenues")
+    assert _revenue_for(Revenues=900, **{_CONTRACT: 950}) == (900, "Revenues")
+
+
 def test_net_income_falls_back_and_years_can_anchor_on_cash_flow():
     end, filed = "2025-12-31", "2026-02-15"
     facts = _facts(
